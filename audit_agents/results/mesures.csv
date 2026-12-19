@@ -1,0 +1,4 @@
+date,framework,variante,config,essai,duree_s,appels_outil,bon_argument,appels_rag,json_valide,precision,rappel,f1,bp_ok,exception
+2026-12-20T00:37:05,langgraph,single,config01.cfg,1,88.2,1,True,0,True,1.0,1.0,1.0,,
+2026-12-20T00:40:57,crewai,single,config01.cfg,1,88.5,1,True,0,True,1.0,1.0,1.0,,
+2026-12-20T00:43:48,llamaindex,single,config01.cfg,1,78.8,1,True,0,True,1.0,1.0,1.0,,
