@@ -1,0 +1,1852 @@
+﻿PROJECT SOURCE CODE
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\agent_crewai.py
+========================================
+
+import os
+
+os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+os.environ.setdefault("CREWAI_TRACING_ENABLED", "false")
+
+from crewai import LLM, Agent, Crew, Task
+from crewai.tools import tool
+
+from audit_common import *
+
+
+def run(nom_fichier: str) -> str:
+    llm = LLM(model=f"ollama/{MODEL}", base_url=f"{BASE_URL}/v1", temperature=0,
+              seed=42, timeout=TIMEOUT, reasoning_effort="none",
+              context_window_size=NUM_CTX)
+    auditeur = Agent(role="Auditeur de pare-feu", goal="Trouver les erreurs de configuration",
+                     backstory=SYSTEM, llm=llm, tools=[tool(decouper_regles)],
+                     max_iter=5, verbose=False)
+    tache = Task(description=question(nom_fichier), agent=auditeur,
+                 expected_output="Un rapport terminÃ© par le bloc JSON demandÃ©")
+    return Crew(agents=[auditeur], tasks=[tache]).kickoff().raw
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\agent_langgraph.py
+========================================
+
+from langchain.agents import create_agent
+from langchain_ollama import ChatOllama
+
+from audit_common import *
+
+
+def run(nom_fichier: str) -> str:
+    llm = ChatOllama(model=MODEL, base_url=BASE_URL, temperature=0, seed=42,
+                     num_ctx=NUM_CTX, reasoning=False,
+                     client_kwargs={"timeout": TIMEOUT})
+    agent = create_agent(llm, tools=[decouper_regles], system_prompt=SYSTEM)
+    res = agent.invoke({"messages": [("user", question(nom_fichier))]},
+                       config={"recursion_limit": 10})
+    return res["messages"][-1].text
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\agent_llamaindex.py
+========================================
+
+import asyncio
+
+from llama_index.core.agent.workflow import FunctionAgent
+from llama_index.llms.ollama import Ollama
+
+from audit_common import *
+
+
+async def _run(nom_fichier: str) -> str:
+    # context_window et request_timeout explicites : les valeurs par dÃ©faut diffÃ¨rent
+    llm = Ollama(model=MODEL, base_url=BASE_URL, temperature=0, context_window=NUM_CTX,
+                 request_timeout=TIMEOUT, thinking=False, additional_kwargs={"seed": 42})
+    agent = FunctionAgent(tools=[decouper_regles], llm=llm, system_prompt=SYSTEM)
+    return str(await agent.run(question(nom_fichier), max_iterations=5))
+
+
+def run(nom_fichier: str) -> str:
+    return asyncio.run(_run(nom_fichier))
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\analyse_echecs.py
+========================================
+
+"""Compte les types d'Ã©chec par framework et variante, Ã  partir de results/mesures.csv."""
+import csv
+from collections import Counter, defaultdict
+
+import audit_common as c
+
+lignes = list(csv.DictReader((c.RESULTS / "mesures.csv").open(encoding="utf-8")))
+total, echecs = Counter(), defaultdict(Counter)
+for l in lignes:
+    cle = (l["framework"], l["variante"])
+    total[cle] += 1
+    if l["exception"]:
+        echecs[cle]["exception (plantage, dÃ©lai)"] += 1
+    elif int(l["appels_outil"]) == 0:
+        echecs[cle]["outil jamais appelÃ©"] += 1
+    elif l["bon_argument"] != "True":
+        echecs[cle]["outil appelÃ© avec un mauvais fichier"] += 1
+    if not l["exception"] and l["json_valide"] != "True":
+        echecs[cle]["JSON final absent ou invalide"] += 1
+    if not l["exception"] and l["json_valide"] == "True" and float(l["f1"]) < 0.5:
+        echecs[cle]["JSON valide mais F1 < 0,5"] += 1
+print("| Framework | Variante | Essais | Type d'Ã©chec | Nombre | Part |\n|---|---|---|---|---|---|")
+for cle in sorted(total):
+    fw, var = cle
+    if not echecs[cle]:
+        print(f"| {fw} | {var} | {total[cle]} | aucun | 0 | 0 % |")
+    for type_, n in echecs[cle].most_common():
+        print(f"| {fw} | {var} | {total[cle]} | {type_} | {n} | {n / total[cle]:.0%} |")
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\audit_common.py
+========================================
+
+"""Partie commune aux 3 frameworks : outil, prompt et rÃ©glages."""
+import json
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+MODEL = os.environ.get("AUDIT_MODEL", "audit-model")
+RESULTS = ROOT / os.environ.get("RESULTS_DIR", "results")
+BASE_URL = "http://localhost:11434"
+NUM_CTX = 8192
+TIMEOUT = 1800  # secondes : le CPU est lent
+
+TOOL_CALLS = []  # rempli Ã  chaque appel rÃ©el de l outil (mesure de fiabilitÃ©)
+
+
+def decouper_regles(nom_fichier: str) -> str:
+    """DÃ©coupe une configuration de pare-feu en rÃ¨gles numÃ©rotÃ©es (JSON).
+
+    Args:
+        nom_fichier: nom du fichier de configuration, par exemple config01.cfg
+    """
+    TOOL_CALLS.append(nom_fichier)
+    chemin = ROOT / "configs" / Path(nom_fichier).name
+    if not chemin.is_file():
+        return f"ERREUR : fichier {nom_fichier} introuvable"
+    regles = [
+        {"ligne": n, "texte": l.strip()}
+        for n, l in enumerate(chemin.read_text(encoding="utf-8").splitlines(), 1)
+        if l.strip() and not l.strip().startswith("!")
+    ]
+    return json.dumps(regles, ensure_ascii=False)
+
+
+TYPES = """- any_any : permit ip any any
+- service_non_securise : telnet (23) ou ftp (21) autorisÃ©
+- admin_exposee : SSH (22) ou RDP (3389) autorisÃ© depuis any
+- regle_masquee : rÃ¨gle jamais atteinte Ã  cause d'une rÃ¨gle prÃ©cÃ©dente
+- doublon : rÃ¨gle identique Ã  une prÃ©cÃ©dente (signaler la seconde)"""
+
+FORMAT_JSON = """```json
+{"erreurs": [{"ligne": 3, "type": "any_any"}]}
+```"""
+
+SYSTEM = f"""Tu es un auditeur de pare-feu. Appelle d'abord l'outil decouper_regles avec le nom du fichier.
+N'invente aucune rÃ¨gle. Cherche uniquement ces erreurs :
+{TYPES}
+RÃ©dige un court rapport, puis termine par un bloc JSON de ce format :
+{FORMAT_JSON}"""
+
+# --- Versions multi-agents (collecte, analyse, rapport) ---
+COLLECTE = """Tu es l'agent de collecte. Appelle l'outil decouper_regles avec le nom du fichier,
+puis recopie les rÃ¨gles numÃ©rotÃ©es telles quelles. Ne fais aucune analyse."""
+
+ANALYSE = f"""Tu es l'agent d'analyse. Ã€ partir des rÃ¨gles numÃ©rotÃ©es reÃ§ues, trouve les erreurs.
+N'invente aucune rÃ¨gle. Cherche uniquement ces erreurs :
+{TYPES}
+Donne une liste : numÃ©ro de ligne, type, courte raison."""
+
+RAPPORT = f"""Tu es l'agent de rapport. Ã€ partir de la liste d'erreurs reÃ§ue, rÃ©dige un court rapport,
+puis termine par un bloc JSON de ce format :
+{FORMAT_JSON}"""
+
+# --- Version RAG ---
+BP_PAR_TYPE = {  # vÃ©ritÃ© terrain : fiche de bonne pratique attendue pour chaque type
+    "any_any": "BP-01", "service_non_securise": "BP-02", "admin_exposee": "BP-03",
+    "regle_masquee": "BP-04", "doublon": "BP-05",
+}
+RAG_CALLS = []
+
+SYSTEM_RAG = f"""Tu es un auditeur de pare-feu. Appelle d'abord l'outil decouper_regles avec le nom du fichier.
+N'invente aucune rÃ¨gle. Cherche uniquement ces erreurs :
+{TYPES}
+Pour chaque type d'erreur trouvÃ©, appelle l'outil chercher_bonne_pratique et cite l'identifiant (BP-xx).
+RÃ©dige un court rapport, puis termine par un bloc JSON de ce format :
+```json
+{{"erreurs": [{{"ligne": 3, "type": "any_any", "bp": "BP-01"}}]}}
+```"""
+
+
+
+def question(nom_fichier: str) -> str:
+    return f"Audite la configuration {nom_fichier}."
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\bench.py
+========================================
+
+"""Usage : python bench.py <framework> <variante> [rÃ©pÃ©titions]
+framework : langgraph | crewai | llamaindex      variante : single | multi | rag"""
+import csv
+import importlib
+import json
+import re
+import sys
+import time
+import urllib.request
+from datetime import datetime
+
+import audit_common as c
+
+PREFIXE = {"single": "agent", "multi": "multi", "rag": "rag"}
+
+
+def prechauffer():
+    """Charge le modÃ¨le en mÃ©moire avant les mesures (ne pas compter ce temps)."""
+    req = urllib.request.Request(
+        f"{c.BASE_URL}/api/generate", method="POST",
+        data=json.dumps({"model": c.MODEL, "prompt": "ok", "stream": False,
+                         "options": {"num_predict": 1}}).encode())
+    urllib.request.urlopen(req, timeout=c.TIMEOUT).read()
+
+
+def extraire(rapport):
+    """Renvoie la liste des erreurs (dicts), ou None si le JSON est absent ou invalide."""
+    blocs = re.findall(r"```json\s*(.*?)```", rapport, re.S)
+    try:
+        liste = json.loads(blocs[-1])["erreurs"]
+        return [{"ligne": int(e["ligne"]), "type": e["type"], "bp": e.get("bp")} for e in liste]
+    except (IndexError, KeyError, ValueError, TypeError):
+        return None
+
+
+def score(trouve, attendu):
+    vp = len(trouve & attendu)
+    p = vp / len(trouve) if trouve else float(not attendu)
+    r = vp / len(attendu) if attendu else 1.0
+    return round(p, 2), round(r, 2), round(2 * p * r / (p + r), 2) if p + r else 0.0
+
+
+def main():
+    nom, variante = sys.argv[1], sys.argv[2]
+    n = int(sys.argv[3]) if len(sys.argv) > 3 else 3
+    module = importlib.import_module(f"{PREFIXE[variante]}_{nom}")
+    sortie = c.RESULTS
+    sortie.mkdir(exist_ok=True)
+    fichier_csv = sortie / "mesures.csv"
+    prechauffer()
+    if variante == "rag":  # construire l'index avant de chronomÃ©trer
+        module._get_retriever()
+    for cfg in sorted((c.ROOT / "configs").glob("*.cfg")):
+        verite = json.loads((c.ROOT / "truth" / f"{cfg.stem}.json").read_text())
+        attendu = {(e["ligne"], e["type"]) for e in verite["erreurs"]}
+        for essai in range(1, n + 1):
+            c.TOOL_CALLS.clear()
+            c.RAG_CALLS.clear()
+            debut, exception, rapport = time.perf_counter(), "", ""
+            try:
+                rapport = module.run(cfg.name)
+            except Exception as e:  # un Ã©chec est un rÃ©sultat : on l'enregistre
+                exception = f"{type(e).__name__}: {e}"[:200]
+            duree = round(time.perf_counter() - debut, 1)
+            erreurs = extraire(rapport)
+            trouve = {(e["ligne"], e["type"]) for e in erreurs or []}
+            p, r, f1 = score(trouve, attendu) if erreurs is not None else (0, 0, 0)
+            bp_ok = ""
+            if variante == "rag":  # part des vraies erreurs avec la bonne fiche citÃ©e
+                vrais = [e for e in erreurs or [] if (e["ligne"], e["type"]) in attendu]
+                bp_ok = round(sum(e["bp"] == c.BP_PAR_TYPE[e["type"]] for e in vrais)
+                              / len(attendu), 2) if attendu else ""
+            ligne = {
+                "date": datetime.now().isoformat(timespec="seconds"), "framework": nom,
+                "variante": variante, "config": cfg.name, "essai": essai, "duree_s": duree,
+                "appels_outil": len(c.TOOL_CALLS), "bon_argument": cfg.name in c.TOOL_CALLS,
+                "appels_rag": len(c.RAG_CALLS), "json_valide": erreurs is not None,
+                "precision": p, "rappel": r, "f1": f1, "bp_ok": bp_ok, "exception": exception,
+            }
+            nouveau = not fichier_csv.exists()
+            with fichier_csv.open("a", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=ligne)
+                if nouveau:
+                    w.writeheader()
+                w.writerow(ligne)
+            (sortie / f"{nom}_{variante}_{cfg.stem}_{essai}_{int(time.time())}.md").write_text(
+                rapport or exception, encoding="utf-8")
+            print(ligne)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\grille.py
+========================================
+
+"""Lit results/mesures.csv et grille_manuelle.json, Ã©crit results/synthese.md."""
+import csv
+import json
+import statistics as st
+from collections import defaultdict
+
+import audit_common as c
+
+FW = ["langgraph", "crewai", "llamaindex"]
+POIDS = {"justesse": 25, "outils": 20, "multi_agents": 15, "temps": 10, "traces": 10,
+         "support_rag": 10, "prise_en_main": 5, "lignes": 5}
+FICHIERS = {"single": "agent_{}.py", "multi": "multi_{}.py", "rag": "rag_{}.py"}
+
+
+def loc(fichier):
+    p = c.ROOT / fichier
+    if not p.exists():
+        return None
+    return sum(1 for l in p.read_text(encoding="utf-8").splitlines()
+               if l.strip() and not l.strip().startswith("#"))
+
+
+def main():
+    lignes = list(csv.DictReader((c.RESULTS / "mesures.csv").open(encoding="utf-8")))
+    groupes = defaultdict(list)
+    for l in lignes:
+        groupes[(l["framework"], l["variante"])].append(l)
+    out = ["# SynthÃ¨se des mesures", "",
+           "| Framework | Variante | Essais | F1 moyen | Appel d'outil OK | JSON valide | Exceptions | DurÃ©e mÃ©diane (s) | Lignes de code |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    stats = {}
+    for (fw, var), ls in sorted(groupes.items()):
+        n = len(ls)
+        f1 = st.mean(float(l["f1"]) for l in ls)
+        outil = sum(l["bon_argument"] == "True" for l in ls) / n
+        js = sum(l["json_valide"] == "True" for l in ls) / n
+        exc = sum(bool(l["exception"]) for l in ls) / n
+        dur = st.median(float(l["duree_s"]) for l in ls)
+        nloc = loc(FICHIERS[var].format(fw) if var != "rag" else f"rag_{fw}.py")
+        stats[(fw, var)] = dict(f1=f1, outil=outil, dur=dur, loc=nloc)
+        out.append(f"| {fw} | {var} | {n} | {f1:.2f} | {outil:.0%} | {js:.0%} | {exc:.0%} | {dur:.0f} | {nloc} |")
+
+    # Notes automatiques (0 Ã  5), calculÃ©es sur single + multi
+    auto = {}
+    for fw in FW:
+        v = [stats[(fw, x)] for x in ("single", "multi") if (fw, x) in stats]
+        if v:
+            auto[fw] = dict(justesse=5 * st.mean(s["f1"] for s in v),
+                            outils=5 * st.mean(s["outil"] for s in v),
+                            dur=st.mean(s["dur"] for s in v),
+                            loc=st.mean(s["loc"] for s in v if s["loc"]))
+    if auto:
+        dmin = min(a["dur"] for a in auto.values())
+        lmin = min(a["loc"] for a in auto.values())
+        for a in auto.values():
+            a["temps"] = 5 * max(dmin, 0.1) / max(a["dur"], 0.1)
+            a["lignes"] = 5 * lmin / a["loc"]
+    manuel = json.loads((c.ROOT / "grille_manuelle.json").read_text(encoding="utf-8"))
+    out += ["", "# Grille notÃ©e (0 Ã  5)", "", "| CritÃ¨re | Poids | " + " | ".join(FW) + " |",
+            "|---|---|" + "---|" * len(FW)]
+    totaux = dict.fromkeys(FW, 0.0)
+    complet = dict.fromkeys(FW, True)
+    for crit, poids in POIDS.items():
+        cells = []
+        for fw in FW:
+            note = auto.get(fw, {}).get(crit) if crit in auto.get(fw, {}) else (
+                manuel.get(crit, {}).get(fw))
+            if note is None:
+                complet[fw] = False
+                cells.append("?")
+            else:
+                totaux[fw] += note * poids / 5
+                cells.append(f"{note:.1f}")
+        out.append(f"| {crit} | {poids} % | " + " | ".join(cells) + " |")
+    out.append("| **Total /100** | | " + " | ".join(
+        f"**{totaux[fw]:.0f}**" + ("" if complet[fw] else " (incomplet)") for fw in FW) + " |")
+    (c.RESULTS / "synthese.md").write_text("\n".join(out) + "\n", encoding="utf-8")
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\grille_manuelle.json
+========================================
+
+{
+  "_aide": "Notes de 0 Ã  5 Ã  remplir Ã  la main, avec une justification dans le rapport. Ne rien deviner : noter ce que vous avez vÃ©cu.",
+  "prise_en_main": {"langgraph": null, "crewai": null, "llamaindex": null},
+  "multi_agents":  {"langgraph": null, "crewai": null, "llamaindex": null},
+  "support_rag":   {"langgraph": null, "crewai": null, "llamaindex": null},
+  "traces":        {"langgraph": null, "crewai": null, "llamaindex": null}
+}
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\multi_crewai.py
+========================================
+
+import os
+
+os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+os.environ.setdefault("CREWAI_TRACING_ENABLED", "false")
+
+from crewai import LLM, Agent, Crew, Process, Task
+from crewai.tools import tool
+
+from audit_common import *
+
+
+def run(nom_fichier: str) -> str:
+    llm = LLM(model=f"ollama/{MODEL}", base_url=f"{BASE_URL}/v1", temperature=0, seed=42,
+              timeout=TIMEOUT, reasoning_effort="none", context_window_size=NUM_CTX)
+    a1 = Agent(role="Agent de collecte", goal="RÃ©cupÃ©rer les rÃ¨gles", backstory=COLLECTE,
+               llm=llm, tools=[tool(decouper_regles)], max_iter=5)
+    a2 = Agent(role="Agent d'analyse", goal="Trouver les erreurs", backstory=ANALYSE, llm=llm)
+    a3 = Agent(role="Agent de rapport", goal="RÃ©diger le rapport", backstory=RAPPORT, llm=llm)
+    t1 = Task(description=question(nom_fichier), agent=a1,
+              expected_output="Les rÃ¨gles numÃ©rotÃ©es")
+    t2 = Task(description="Analyse les rÃ¨gles de la tÃ¢che prÃ©cÃ©dente.", agent=a2,
+              expected_output="Liste des erreurs : ligne, type, raison", context=[t1])
+    t3 = Task(description="RÃ©dige le rapport Ã  partir de la liste d'erreurs.", agent=a3,
+              expected_output="Un rapport terminÃ© par le bloc JSON demandÃ©", context=[t2])
+    crew = Crew(agents=[a1, a2, a3], tasks=[t1, t2, t3], process=Process.sequential)
+    return crew.kickoff().raw
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\multi_crewai_trace.py
+========================================
+
+import os
+
+os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+os.environ.setdefault("CREWAI_TRACING_ENABLED", "false")
+
+from crewai import LLM, Agent, Crew, Process, Task
+from crewai.tools import tool
+
+from audit_common import *
+
+
+def run(nom_fichier: str) -> str:
+    llm = LLM(model=f"ollama/{MODEL}", base_url=f"{BASE_URL}/v1", temperature=0, seed=42,
+              timeout=TIMEOUT, reasoning_effort="none", context_window_size=NUM_CTX)
+    a1 = Agent(role="Agent de collecte", goal="RÃ©cupÃ©rer les rÃ¨gles", backstory=COLLECTE,
+               llm=llm, tools=[tool(decouper_regles)], max_iter=5, verbose=True)
+    a2 = Agent(role="Agent d'analyse", goal="Trouver les erreurs", backstory=ANALYSE, llm=llm, verbose=True)
+    a3 = Agent(role="Agent de rapport", goal="RÃ©diger le rapport", backstory=RAPPORT, llm=llm, verbose=True)
+    t1 = Task(description=question(nom_fichier), agent=a1,
+              expected_output="Les rÃ¨gles numÃ©rotÃ©es")
+    t2 = Task(description="Analyse les rÃ¨gles de la tÃ¢che prÃ©cÃ©dente.", agent=a2,
+              expected_output="Liste des erreurs : ligne, type, raison", context=[t1])
+    t3 = Task(description="RÃ©dige le rapport Ã  partir de la liste d'erreurs.", agent=a3,
+              expected_output="Un rapport terminÃ© par le bloc JSON demandÃ©", context=[t2])
+    crew = Crew(agents=[a1, a2, a3], tasks=[t1, t2, t3], process=Process.sequential, verbose=True)
+    return crew.kickoff().raw
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\multi_langgraph.py
+========================================
+
+from typing import TypedDict
+
+from langchain.agents import create_agent
+from langchain_ollama import ChatOllama
+from langgraph.graph import END, START, StateGraph
+
+from audit_common import *
+
+
+class Etat(TypedDict):
+    fichier: str
+    regles: str
+    erreurs: str
+    rapport: str
+
+
+def run(nom_fichier: str) -> str:
+    llm = ChatOllama(model=MODEL, base_url=BASE_URL, temperature=0, seed=42,
+                     num_ctx=NUM_CTX, reasoning=False, client_kwargs={"timeout": TIMEOUT})
+    collecte = create_agent(llm, tools=[decouper_regles], system_prompt=COLLECTE)
+
+    def n_collecte(e: Etat):
+        r = collecte.invoke({"messages": [("user", question(e["fichier"]))]},
+                            config={"recursion_limit": 10})
+        return {"regles": r["messages"][-1].text}
+
+    def n_analyse(e: Etat):
+        return {"erreurs": llm.invoke([("system", ANALYSE), ("user", e["regles"])]).text}
+
+    def n_rapport(e: Etat):
+        return {"rapport": llm.invoke([("system", RAPPORT), ("user", e["erreurs"])]).text}
+
+    g = StateGraph(Etat)
+    g.add_node("collecte", n_collecte)
+    g.add_node("analyse", n_analyse)
+    g.add_node("rapport", n_rapport)
+    g.add_edge(START, "collecte")
+    g.add_edge("collecte", "analyse")
+    g.add_edge("analyse", "rapport")
+    g.add_edge("rapport", END)
+    return g.compile().invoke({"fichier": nom_fichier})["rapport"]
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\multi_langgraph_trace.py
+========================================
+
+from typing import TypedDict
+
+from langchain.agents import create_agent
+from langchain_ollama import ChatOllama
+from langgraph.graph import END, START, StateGraph
+
+from audit_common import *
+
+
+class Etat(TypedDict):
+    fichier: str
+    regles: str
+    erreurs: str
+    rapport: str
+
+
+def run(nom_fichier: str) -> str:
+    llm = ChatOllama(model=MODEL, base_url=BASE_URL, temperature=0, seed=42,
+                     num_ctx=NUM_CTX, reasoning=False, client_kwargs={"timeout": TIMEOUT})
+    collecte = create_agent(llm, tools=[decouper_regles], system_prompt=COLLECTE)
+
+    def n_collecte(e: Etat):
+        r = collecte.invoke({"messages": [("user", question(e["fichier"]))]},
+                            config={"recursion_limit": 10})
+        return {"regles": r["messages"][-1].text}
+
+    def n_analyse(e: Etat):
+        return {"erreurs": llm.invoke([("system", ANALYSE), ("user", e["regles"])]).text}
+
+    def n_rapport(e: Etat):
+        return {"rapport": llm.invoke([("system", RAPPORT), ("user", e["erreurs"])]).text}
+
+    g = StateGraph(Etat)
+    g.add_node("collecte", n_collecte)
+    g.add_node("analyse", n_analyse)
+    g.add_node("rapport", n_rapport)
+    g.add_edge(START, "collecte")
+    g.add_edge("collecte", "analyse")
+    g.add_edge("analyse", "rapport")
+    g.add_edge("rapport", END)
+    app = g.compile()
+
+    initial_state = {"fichier": nom_fichier}
+
+    for update in app.stream(initial_state, stream_mode="updates"):
+       print("\n========== LANGGRAPH UPDATE ==========")
+       print(update)
+
+    result = app.invoke(initial_state)
+    return result["rapport"]
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\multi_llamaindex.py
+========================================
+
+import asyncio
+
+from llama_index.core.agent.workflow import AgentWorkflow, FunctionAgent
+from llama_index.llms.ollama import Ollama
+
+from audit_common import *
+
+
+async def _run(nom_fichier: str) -> str:
+    llm = Ollama(model=MODEL, base_url=BASE_URL, temperature=0, context_window=NUM_CTX,
+                 request_timeout=TIMEOUT, thinking=False, additional_kwargs={"seed": 42})
+    collecte = FunctionAgent(name="collecte", description="RÃ©cupÃ¨re les rÃ¨gles du fichier.",
+                             system_prompt=COLLECTE + " Ensuite passe la main Ã  l'agent analyse.",
+                             tools=[decouper_regles], llm=llm, can_handoff_to=["analyse"])
+    analyse = FunctionAgent(name="analyse", description="Trouve les erreurs dans les rÃ¨gles.",
+                            system_prompt=ANALYSE + " Ensuite passe la main Ã  l'agent rapport.",
+                            tools=[], llm=llm, can_handoff_to=["rapport"])
+    rapport = FunctionAgent(name="rapport", description="RÃ©dige le rapport final.",
+                            system_prompt=RAPPORT, tools=[], llm=llm)
+    wf = AgentWorkflow(agents=[collecte, analyse, rapport], root_agent="collecte")
+    return str(await wf.run(user_msg=question(nom_fichier), max_iterations=15))
+
+
+def run(nom_fichier: str) -> str:
+    return asyncio.run(_run(nom_fichier))
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\rag_llamaindex.py
+========================================
+
+import asyncio
+
+from llama_index.core import Settings, SimpleDirectoryReader, VectorStoreIndex
+from llama_index.core.agent.workflow import FunctionAgent
+from llama_index.embeddings.ollama import OllamaEmbedding
+from llama_index.llms.ollama import Ollama
+
+from audit_common import *
+
+EMBED_MODEL = "nomic-embed-text"
+_retriever = None
+
+
+def _get_retriever():
+    global _retriever
+    if _retriever is None:  # l'index est construit une seule fois (hors mesure : voir bench.py)
+        Settings.embed_model = OllamaEmbedding(model_name=EMBED_MODEL, base_url=BASE_URL)
+        docs = SimpleDirectoryReader(str(ROOT / "corpus")).load_data()
+        _retriever = VectorStoreIndex.from_documents(docs).as_retriever(similarity_top_k=2)
+    return _retriever
+
+
+def chercher_bonne_pratique(question_audit: str) -> str:
+    """Cherche la fiche de bonne pratique qui correspond Ã  une erreur.
+
+    Args:
+        question_audit: description courte de l'erreur, par exemple Â« telnet autorisÃ© Â»
+    """
+    RAG_CALLS.append(question_audit)
+    return "\n\n".join(n.get_content() for n in _get_retriever().retrieve(question_audit))
+
+
+async def _run(nom_fichier: str) -> str:
+    _get_retriever()
+    llm = Ollama(model=MODEL, base_url=BASE_URL, temperature=0, context_window=NUM_CTX,
+                 request_timeout=TIMEOUT, thinking=False, additional_kwargs={"seed": 42})
+    agent = FunctionAgent(tools=[decouper_regles, chercher_bonne_pratique], llm=llm,
+                          system_prompt=SYSTEM_RAG)
+    return str(await agent.run(question(nom_fichier), max_iterations=12))
+
+
+def run(nom_fichier: str) -> str:
+    return asyncio.run(_run(nom_fichier))
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\run_all.py
+========================================
+
+"""Lance toutes les mesures d'un coup (Ã  lancer pendant un crÃ©neau rÃ©servÃ©).
+Usage : python run_all.py [rÃ©pÃ©titions]"""
+import subprocess
+import sys
+
+n = sys.argv[1] if len(sys.argv) > 1 else "3"
+for fw in ("langgraph", "crewai", "llamaindex"):
+    for var in ("single", "multi"):
+        subprocess.run([sys.executable, "bench.py", fw, var, n])
+subprocess.run([sys.executable, "bench.py", "llamaindex", "rag", n])
+subprocess.run([sys.executable, "grille.py"])
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\supprimer_mesures.py
+========================================
+
+"""Supprime d'un fichier de mesures toutes les lignes d'une combinaison, pour la refaire.
+Usage : python supprimer_mesures.py <framework> <variante>
+Une copie de sÃ©curitÃ© est crÃ©Ã©e (mesures.csv.bak)."""
+import csv
+import shutil
+import sys
+
+import audit_common as c
+
+fw, var = sys.argv[1], sys.argv[2]
+fichier = c.RESULTS / "mesures.csv"
+shutil.copy(fichier, fichier.with_suffix(".csv.bak"))
+lignes = list(csv.DictReader(fichier.open(encoding="utf-8")))
+gardees = [l for l in lignes if not (l["framework"] == fw and l["variante"] == var)]
+with fichier.open("w", newline="", encoding="utf-8") as f:
+    w = csv.DictWriter(f, fieldnames=lignes[0].keys())
+    w.writeheader()
+    w.writerows(gardees)
+print(f"{len(lignes) - len(gardees)} lignes supprimÃ©es pour {fw} {var}")
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\traces.py
+========================================
+
+"""Affiche les Ã©tapes de l'agent mono-agent d'un framework (critÃ¨re Â« traces Â»).
+Usage : python traces.py langgraph|crewai|llamaindex [config01.cfg]"""
+import asyncio
+import sys
+
+from audit_common import *
+
+fw = sys.argv[1]
+cfg = sys.argv[2] if len(sys.argv) > 2 else "config01.cfg"
+
+if fw == "langgraph":
+    from langchain.agents import create_agent
+    from langchain_ollama import ChatOllama
+    llm = ChatOllama(model=MODEL, base_url=BASE_URL, temperature=0, seed=42, num_ctx=NUM_CTX,
+                     reasoning=False, client_kwargs={"timeout": TIMEOUT})
+    agent = create_agent(llm, tools=[decouper_regles], system_prompt=SYSTEM)
+    for etape in agent.stream({"messages": [("user", question(cfg))]}, stream_mode="updates"):
+        for noeud, maj in etape.items():
+            for m in maj["messages"]:
+                print(f"[{noeud}] {type(m).__name__}: {str(m.content)[:120]!r} {getattr(m, 'tool_calls', '')}")
+
+elif fw == "crewai":
+    import os
+    os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+    from crewai import LLM, Agent, Crew, Task
+    from crewai.tools import tool
+    llm = LLM(model=f"ollama/{MODEL}", base_url=f"{BASE_URL}/v1", temperature=0, seed=42,
+              timeout=TIMEOUT, reasoning_effort="none", context_window_size=NUM_CTX)
+    a = Agent(role="Auditeur de pare-feu", goal="Trouver les erreurs", backstory=SYSTEM, llm=llm,
+              tools=[tool(decouper_regles)], verbose=True)
+    t = Task(description=question(cfg), agent=a, expected_output="Un rapport avec le JSON")
+    Crew(agents=[a], tasks=[t], verbose=True).kickoff()
+
+elif fw == "llamaindex":
+    from llama_index.core.agent.workflow import FunctionAgent
+    from llama_index.llms.ollama import Ollama
+
+    async def main():
+        llm = Ollama(model=MODEL, base_url=BASE_URL, temperature=0, context_window=NUM_CTX,
+                     request_timeout=TIMEOUT, thinking=False, additional_kwargs={"seed": 42})
+        agent = FunctionAgent(tools=[decouper_regles], llm=llm, system_prompt=SYSTEM)
+        handler = agent.run(question(cfg), max_iterations=5)
+        async for ev in handler.stream_events():
+            print(type(ev).__name__, str(getattr(ev, "tool_name", "")), str(getattr(ev, "tool_output", ""))[:80])
+        await handler
+    asyncio.run(main())
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_multi_config01_1_1797791480.md
+========================================
+
+Voici le rapport de sÃ©curitÃ© basÃ© sur la liste des erreurs analysÃ©es :
+
+**Rapport d'Analyse de SÃ©curitÃ©**
+
+L'examen des configurations rÃ©seau a rÃ©vÃ©lÃ© trois vulnÃ©rabilitÃ©s critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **AccÃ¨s Telnet non sÃ©curisÃ© (Ligne 3)** : Le service Telnet (port 23) est autorisÃ© depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.20. Ce protocole transmet les donnÃ©es en clair, exposant les identifiants et les communications Ã  l'Ã©coute. Il est impÃ©ratif de dÃ©sactiver ce service ou de le remplacer par SSH avec des rÃ¨gles d'accÃ¨s restreintes.
+2.  **Administration SSH exposÃ©e (Ligne 4)** : L'accÃ¨s SSH (port 22) vers l'hÃ´te 10.0.0.30 est ouvert depuis n'importe quelle source. Bien que SSH soit plus sÃ©curisÃ© que Telnet, l'exposition Ã  tous les rÃ©seaux augmente considÃ©rablement la surface d'attaque face aux tentatives de force brute. Des rÃ¨gles de filtrage strictes limitant l'accÃ¨s aux adresses IP de gestion doivent Ãªtre appliquÃ©es.
+3.  **RÃ¨gle de trafic gÃ©nÃ©rique prÃ©maturÃ©e (Ligne 5)** : Une rÃ¨gle autorisant tout le trafic (`permit ip any any`) a Ã©tÃ© placÃ©e avant la fin de la liste des rÃ¨gles de filtrage. Cette configuration annule l'effet de toutes les rÃ¨gles prÃ©cÃ©dentes, rendant toute politique de sÃ©curitÃ© dÃ©finie inutile car elle est contournÃ©e par dÃ©faut. Cette rÃ¨gle doit Ãªtre supprimÃ©e ou dÃ©placÃ©e Ã  la toute fin de la liste, aprÃ¨s toutes les exceptions spÃ©cifiques.
+
+**Recommandations :**
+*   DÃ©sactiver immÃ©diatement Telnet sur l'hÃ´te 10.0.0.20.
+*   Restreindre l'accÃ¨s SSH sur l'hÃ´te 10.0.0.30 aux seules adresses IP de confiance.
+*   Supprimer ou repositionner la rÃ¨gle `permit ip any any` en derniÃ¨re position de la liste ACL.
+
+```json
+{"erreurs": [{"ligne": 5, "type": "any_any"}, {"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_multi_config01_1_1797796845.md
+========================================
+
+Voici le rapport de sÃ©curitÃ© basÃ© sur la liste des erreurs analysÃ©es :
+
+**Rapport d'Analyse de SÃ©curitÃ©**
+
+L'examen des configurations rÃ©seau a rÃ©vÃ©lÃ© trois vulnÃ©rabilitÃ©s critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **AccÃ¨s Telnet non sÃ©curisÃ© (Ligne 3)** : Le service Telnet (port 23) est autorisÃ© depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.20. Ce protocole transmet les donnÃ©es en clair, exposant les identifiants et les communications Ã  l'Ã©coute. Il est impÃ©ratif de dÃ©sactiver ce service ou de le remplacer par SSH avec des rÃ¨gles d'accÃ¨s restreintes.
+2.  **Administration SSH exposÃ©e (Ligne 4)** : L'accÃ¨s SSH (port 22) vers l'hÃ´te 10.0.0.30 est ouvert depuis n'importe quelle source. Bien que SSH soit plus sÃ©curisÃ© que Telnet, l'exposition Ã  tous les rÃ©seaux augmente considÃ©rablement la surface d'attaque face aux tentatives de force brute. Des rÃ¨gles de filtrage strictes limitant l'accÃ¨s aux adresses IP de gestion doivent Ãªtre appliquÃ©es.
+3.  **RÃ¨gle de trafic gÃ©nÃ©rique prÃ©maturÃ©e (Ligne 5)** : Une rÃ¨gle autorisant tout le trafic (`permit ip any any`) a Ã©tÃ© placÃ©e avant la fin de la liste des rÃ¨gles de filtrage. Cette configuration annule l'effet de toutes les rÃ¨gles prÃ©cÃ©dentes, rendant toute politique de sÃ©curitÃ© dÃ©finie inutile car elle est contournÃ©e par dÃ©faut. Cette rÃ¨gle doit Ãªtre supprimÃ©e ou dÃ©placÃ©e Ã  la toute fin de la liste, aprÃ¨s toutes les exceptions spÃ©cifiques.
+
+**Recommandations :**
+*   DÃ©sactiver immÃ©diatement Telnet sur l'hÃ´te 10.0.0.20.
+*   Restreindre l'accÃ¨s SSH sur l'hÃ´te 10.0.0.30 aux seules adresses IP de confiance.
+*   Supprimer ou repositionner la rÃ¨gle `permit ip any any` en derniÃ¨re position de la liste ACL.
+
+```json
+{"erreurs": [{"ligne": 5, "type": "any_any"}, {"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_multi_config01_2_1797796968.md
+========================================
+
+Voici le rapport de sÃ©curitÃ© basÃ© sur la liste des erreurs analysÃ©es :
+
+**Rapport d'Analyse de SÃ©curitÃ©**
+
+L'examen des configurations rÃ©seau a rÃ©vÃ©lÃ© trois vulnÃ©rabilitÃ©s critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **AccÃ¨s Telnet non sÃ©curisÃ© (Ligne 3)** : Le service Telnet (port 23) est autorisÃ© depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.20. Ce protocole transmet les donnÃ©es en clair, exposant les identifiants et les communications Ã  l'Ã©coute. Il est impÃ©ratif de dÃ©sactiver ce service ou de le remplacer par SSH avec des rÃ¨gles d'accÃ¨s restreintes.
+2.  **Administration SSH exposÃ©e (Ligne 4)** : L'accÃ¨s SSH (port 22) vers l'hÃ´te 10.0.0.30 est ouvert depuis n'importe quelle source. Bien que SSH soit plus sÃ©curisÃ© que Telnet, l'exposition Ã  tous les rÃ©seaux augmente considÃ©rablement la surface d'attaque face aux tentatives de force brute. Des rÃ¨gles de filtrage strictes limitant l'accÃ¨s aux adresses IP de gestion doivent Ãªtre appliquÃ©es.
+3.  **RÃ¨gle de trafic gÃ©nÃ©rique prÃ©maturÃ©e (Ligne 5)** : Une rÃ¨gle autorisant tout le trafic (`permit ip any any`) a Ã©tÃ© placÃ©e avant la fin de la liste des rÃ¨gles de filtrage. Cette configuration annule l'effet de toutes les rÃ¨gles prÃ©cÃ©dentes, rendant toute politique de sÃ©curitÃ© dÃ©finie inutile car elle est contournÃ©e par dÃ©faut. Cette rÃ¨gle doit Ãªtre supprimÃ©e ou dÃ©placÃ©e Ã  la toute fin de la liste, aprÃ¨s toutes les exceptions spÃ©cifiques.
+
+**Recommandations :**
+*   DÃ©sactiver immÃ©diatement Telnet sur l'hÃ´te 10.0.0.20.
+*   Restreindre l'accÃ¨s SSH sur l'hÃ´te 10.0.0.30 aux seules adresses IP de confiance.
+*   Supprimer ou repositionner la rÃ¨gle `permit ip any any` en derniÃ¨re position de la liste ACL.
+
+```json
+{"erreurs": [{"ligne": 5, "type": "any_any"}, {"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_multi_config01_3_1797797084.md
+========================================
+
+Voici le rapport de sÃ©curitÃ© basÃ© sur la liste des erreurs analysÃ©es :
+
+**Rapport d'Analyse de SÃ©curitÃ©**
+
+L'examen des configurations rÃ©seau a rÃ©vÃ©lÃ© trois vulnÃ©rabilitÃ©s critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **AccÃ¨s Telnet non sÃ©curisÃ© (Ligne 3)** : Le service Telnet (port 23) est autorisÃ© depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.20. Ce protocole transmet les donnÃ©es en clair, exposant les identifiants et les communications Ã  l'Ã©coute. Il est impÃ©ratif de dÃ©sactiver ce service ou de le remplacer par SSH avec des rÃ¨gles d'accÃ¨s restreintes.
+2.  **Administration SSH exposÃ©e (Ligne 4)** : L'accÃ¨s SSH (port 22) vers l'hÃ´te 10.0.0.30 est ouvert depuis n'importe quelle source. Bien que SSH soit plus sÃ©curisÃ© que Telnet, l'exposition Ã  tous les rÃ©seaux augmente considÃ©rablement la surface d'attaque face aux tentatives de force brute. Des rÃ¨gles de filtrage strictes limitant l'accÃ¨s aux adresses IP de gestion doivent Ãªtre appliquÃ©es.
+3.  **RÃ¨gle de trafic gÃ©nÃ©rique prÃ©maturÃ©e (Ligne 5)** : Une rÃ¨gle autorisant tout le trafic (`permit ip any any`) a Ã©tÃ© placÃ©e avant la fin de la liste des rÃ¨gles de filtrage. Cette configuration annule l'effet de toutes les rÃ¨gles prÃ©cÃ©dentes, rendant toute politique de sÃ©curitÃ© dÃ©finie inutile car elle est contournÃ©e par dÃ©faut. Cette rÃ¨gle doit Ãªtre supprimÃ©e ou dÃ©placÃ©e Ã  la toute fin de la liste, aprÃ¨s toutes les exceptions spÃ©cifiques.
+
+**Recommandations :**
+*   DÃ©sactiver immÃ©diatement Telnet sur l'hÃ´te 10.0.0.20.
+*   Restreindre l'accÃ¨s SSH sur l'hÃ´te 10.0.0.30 aux seules adresses IP de confiance.
+*   Supprimer ou repositionner la rÃ¨gle `permit ip any any` en derniÃ¨re position de la liste ACL.
+
+```json
+{"erreurs": [{"ligne": 5, "type": "any_any"}, {"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_multi_config02_1_1797791621.md
+========================================
+
+Voici le rapport d'analyse des erreurs dÃ©tectÃ©es dans la configuration :
+
+**Rapport d'Analyse de Configuration**
+
+L'audit de la liste d'accÃ¨s a rÃ©vÃ©lÃ© trois anomalies critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **SÃ©curitÃ© (Ligne 3)** : Une rÃ¨gle autorise le protocole FTP sur le port 21 depuis n'importe quelle adresse IP (`any`). Cette configuration expose le service Ã  des risques de sÃ©curitÃ© Ã©levÃ©s, car elle permet un accÃ¨s non chiffrÃ© et potentiellement malveillant au rÃ©seau entier. Il est impÃ©ratif de restreindre cette source ou de remplacer ce service par une alternative sÃ©curisÃ©e (comme SFTP).
+2.  **Redondance (Ligne 4)** : La rÃ¨gle dÃ©finie Ã  la ligne 4 est identique Ã  celle de la ligne 2. Cette duplication inutile alourdit la configuration sans apporter de valeur ajoutÃ©e en termes de sÃ©curitÃ© ou de fonctionnalitÃ©. Elle doit Ãªtre supprimÃ©e pour optimiser les performances du traitement des paquets.
+3.  **RÃ¨gle GÃ©nÃ©rique (Ligne 5)** : La rÃ¨gle `permit ip any any` Ã  la ligne 5 agit comme une porte ouverte par dÃ©faut. Elle autorise tout le trafic restant, ce qui annule souvent l'effet des rÃ¨gles prÃ©cÃ©dentes plus restrictives et constitue une faille de sÃ©curitÃ© majeure si elle n'est pas intentionnelle (ce qui est rarement le cas dans une configuration sÃ©curisÃ©e).
+
+**Recommandations :**
+*   Modifier ou supprimer la rÃ¨gle FTP (Ligne 3).
+*   Supprimer la ligne 4.
+*   RÃ©examiner et probablement retirer la rÃ¨gle gÃ©nÃ©rique (Ligne 5) ou la placer en toute fin de liste avec une justification documentÃ©e.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_multi_config02_1_1797797224.md
+========================================
+
+Voici le rapport d'analyse des erreurs dÃ©tectÃ©es dans la configuration :
+
+**Rapport d'Analyse de Configuration**
+
+L'audit de la liste d'accÃ¨s a rÃ©vÃ©lÃ© trois anomalies critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **SÃ©curitÃ© (Ligne 3)** : Une rÃ¨gle autorise le protocole FTP sur le port 21 depuis n'importe quelle adresse IP (`any`). Cette configuration expose le service Ã  des risques de sÃ©curitÃ© Ã©levÃ©s, car elle permet un accÃ¨s non chiffrÃ© et potentiellement malveillant au rÃ©seau entier. Il est impÃ©ratif de restreindre cette source ou de remplacer ce service par une alternative sÃ©curisÃ©e (comme SFTP).
+2.  **Redondance (Ligne 4)** : La rÃ¨gle dÃ©finie Ã  la ligne 4 est identique Ã  celle de la ligne 2. Cette duplication inutile alourdit la configuration sans apporter de valeur ajoutÃ©e en termes de sÃ©curitÃ© ou de fonctionnalitÃ©. Elle doit Ãªtre supprimÃ©e pour optimiser les performances du traitement des paquets.
+3.  **RÃ¨gle GÃ©nÃ©rique (Ligne 5)** : La rÃ¨gle `permit ip any any` Ã  la ligne 5 agit comme une porte ouverte par dÃ©faut. Elle autorise tout le trafic restant, ce qui annule souvent l'effet des rÃ¨gles prÃ©cÃ©dentes plus restrictives et constitue une faille de sÃ©curitÃ© majeure si elle n'est pas intentionnelle (ce qui est rarement le cas dans une configuration sÃ©curisÃ©e).
+
+**Recommandations :**
+*   Modifier ou supprimer la rÃ¨gle FTP (Ligne 3).
+*   Supprimer la ligne 4.
+*   RÃ©examiner et probablement retirer la rÃ¨gle gÃ©nÃ©rique (Ligne 5) ou la placer en toute fin de liste avec une justification documentÃ©e.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_multi_config02_2_1797797330.md
+========================================
+
+Voici le rapport d'analyse des erreurs dÃ©tectÃ©es dans la configuration :
+
+**Rapport d'Analyse de Configuration**
+
+L'audit de la liste d'accÃ¨s a rÃ©vÃ©lÃ© trois anomalies critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **SÃ©curitÃ© (Ligne 3)** : Une rÃ¨gle autorise le protocole FTP sur le port 21 depuis n'importe quelle adresse IP (`any`). Cette configuration expose le service Ã  des risques de sÃ©curitÃ© Ã©levÃ©s, car elle permet un accÃ¨s non chiffrÃ© et potentiellement malveillant au rÃ©seau entier. Il est impÃ©ratif de restreindre cette source ou de remplacer ce service par une alternative sÃ©curisÃ©e (comme SFTP).
+2.  **Redondance (Ligne 4)** : La rÃ¨gle dÃ©finie Ã  la ligne 4 est identique Ã  celle de la ligne 2. Cette duplication inutile alourdit la configuration sans apporter de valeur ajoutÃ©e en termes de sÃ©curitÃ© ou de fonctionnalitÃ©. Elle doit Ãªtre supprimÃ©e pour optimiser les performances du traitement des paquets.
+3.  **RÃ¨gle GÃ©nÃ©rique (Ligne 5)** : La rÃ¨gle `permit ip any any` Ã  la ligne 5 agit comme une porte ouverte par dÃ©faut. Elle autorise tout le trafic restant, ce qui annule souvent l'effet des rÃ¨gles prÃ©cÃ©dentes plus restrictives et constitue une faille de sÃ©curitÃ© majeure si elle n'est pas intentionnelle (ce qui est rarement le cas dans une configuration sÃ©curisÃ©e).
+
+**Recommandations :**
+*   Modifier ou supprimer la rÃ¨gle FTP (Ligne 3).
+*   Supprimer la ligne 4.
+*   RÃ©examiner et probablement retirer la rÃ¨gle gÃ©nÃ©rique (Ligne 5) ou la placer en toute fin de liste avec une justification documentÃ©e.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_multi_config02_3_1797797437.md
+========================================
+
+Voici le rapport d'analyse des erreurs dÃ©tectÃ©es dans la configuration :
+
+**Rapport d'Analyse de Configuration**
+
+L'audit de la liste d'accÃ¨s a rÃ©vÃ©lÃ© trois anomalies critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **SÃ©curitÃ© (Ligne 3)** : Une rÃ¨gle autorise le protocole FTP sur le port 21 depuis n'importe quelle adresse IP (`any`). Cette configuration expose le service Ã  des risques de sÃ©curitÃ© Ã©levÃ©s, car elle permet un accÃ¨s non chiffrÃ© et potentiellement malveillant au rÃ©seau entier. Il est impÃ©ratif de restreindre cette source ou de remplacer ce service par une alternative sÃ©curisÃ©e (comme SFTP).
+2.  **Redondance (Ligne 4)** : La rÃ¨gle dÃ©finie Ã  la ligne 4 est identique Ã  celle de la ligne 2. Cette duplication inutile alourdit la configuration sans apporter de valeur ajoutÃ©e en termes de sÃ©curitÃ© ou de fonctionnalitÃ©. Elle doit Ãªtre supprimÃ©e pour optimiser les performances du traitement des paquets.
+3.  **RÃ¨gle GÃ©nÃ©rique (Ligne 5)** : La rÃ¨gle `permit ip any any` Ã  la ligne 5 agit comme une porte ouverte par dÃ©faut. Elle autorise tout le trafic restant, ce qui annule souvent l'effet des rÃ¨gles prÃ©cÃ©dentes plus restrictives et constitue une faille de sÃ©curitÃ© majeure si elle n'est pas intentionnelle (ce qui est rarement le cas dans une configuration sÃ©curisÃ©e).
+
+**Recommandations :**
+*   Modifier ou supprimer la rÃ¨gle FTP (Ligne 3).
+*   Supprimer la ligne 4.
+*   RÃ©examiner et probablement retirer la rÃ¨gle gÃ©nÃ©rique (Ligne 5) ou la placer en toute fin de liste avec une justification documentÃ©e.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_single_config01_1_1797723657.md
+========================================
+
+# Rapport d'audit de configuration config01.cfg
+
+## Analyse des rÃ¨gles
+
+La configuration contient les rÃ¨gles suivantes :
+
+- **Ligne 2** : Autorise le trafic HTTPS (port 443) vers l'hÃ´te 10.0.0.10 - OK
+- **Ligne 3** : Autorise le trafic Telnet (port 23) vers l'hÃ´te 10.0.0.20 - **ERREUR** : service non sÃ©curisÃ©
+- **Ligne 4** : Autorise le trafic SSH (port 22) depuis any vers l'hÃ´te 10.0.0.30 - **ERREUR** : admin exposÃ©e
+- **Ligne 5** : Autorise tout le trafic IP (any any) - **ERREUR** : any_any
+- **Ligne 6** : RÃ¨gle de refus qui sera toujours masquÃ©e par la rÃ¨gle prÃ©cÃ©dente (ligne 5) - **ERREUR** : regle_masquee
+
+## RÃ©sumÃ© des erreurs dÃ©tectÃ©es
+
+1. **service_non_securise** (ligne 3) : Telnet autorisÃ©
+2. **admin_exposee** (ligne 4) : SSH autorisÃ© depuis any
+3. **any_any** (ligne 5) : RÃ¨gle permissive trop large
+4. **regle_masquee** (ligne 6) : RÃ¨gle jamais atteinte
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_single_config01_1_1797791230.md
+========================================
+
+# Rapport d'audit de configuration config01.cfg
+
+## Analyse des rÃ¨gles
+
+La configuration contient les rÃ¨gles suivantes :
+
+- **Ligne 2** : Autorise le trafic HTTPS (port 443) vers l'hÃ´te 10.0.0.10 - OK
+- **Ligne 3** : Autorise le trafic Telnet (port 23) vers l'hÃ´te 10.0.0.20 - **ERREUR** : service non sÃ©curisÃ©
+- **Ligne 4** : Autorise le trafic SSH (port 22) depuis any vers l'hÃ´te 10.0.0.30 - **ERREUR** : admin exposÃ©e
+- **Ligne 5** : Autorise tout le trafic IP (any any) - **ERREUR** : any_any
+- **Ligne 6** : RÃ¨gle de refus qui sera toujours masquÃ©e par la rÃ¨gle prÃ©cÃ©dente (ligne 5) - **ERREUR** : regle_masquee
+
+## RÃ©sumÃ© des erreurs dÃ©tectÃ©es
+
+1. **service_non_securise** (ligne 3) : Telnet autorisÃ©
+2. **admin_exposee** (ligne 4) : SSH autorisÃ© depuis any
+3. **any_any** (ligne 5) : RÃ¨gle permissive trop large
+4. **regle_masquee** (ligne 6) : RÃ¨gle jamais atteinte
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_single_config01_1_1797796313.md
+========================================
+
+# Rapport d'audit de configuration config01.cfg
+
+## Analyse des rÃ¨gles
+
+La configuration contient les rÃ¨gles suivantes :
+
+- **Ligne 2** : Autorise le trafic HTTPS (port 443) vers l'hÃ´te 10.0.0.10 - OK
+- **Ligne 3** : Autorise le trafic Telnet (port 23) vers l'hÃ´te 10.0.0.20 - **ERREUR** : service non sÃ©curisÃ©
+- **Ligne 4** : Autorise le trafic SSH (port 22) depuis any vers l'hÃ´te 10.0.0.30 - **ERREUR** : admin exposÃ©e
+- **Ligne 5** : Autorise tout le trafic IP (any any) - **ERREUR** : any_any
+- **Ligne 6** : RÃ¨gle de refus qui sera toujours masquÃ©e par la rÃ¨gle prÃ©cÃ©dente (ligne 5) - **ERREUR** : regle_masquee
+
+## RÃ©sumÃ© des erreurs dÃ©tectÃ©es
+
+1. **service_non_securise** (ligne 3) : Telnet autorisÃ©
+2. **admin_exposee** (ligne 4) : SSH autorisÃ© depuis any
+3. **any_any** (ligne 5) : RÃ¨gle permissive trop large
+4. **regle_masquee** (ligne 6) : RÃ¨gle jamais atteinte
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_single_config01_2_1797796374.md
+========================================
+
+# Rapport d'audit de configuration config01.cfg
+
+## Analyse des rÃ¨gles
+
+La configuration contient les rÃ¨gles suivantes :
+
+- **Ligne 2** : Autorise le trafic HTTPS (port 443) vers l'hÃ´te 10.0.0.10 - OK
+- **Ligne 3** : Autorise le trafic Telnet (port 23) vers l'hÃ´te 10.0.0.20 - **ERREUR** : service non sÃ©curisÃ©
+- **Ligne 4** : Autorise le trafic SSH (port 22) depuis any vers l'hÃ´te 10.0.0.30 - **ERREUR** : admin exposÃ©e
+- **Ligne 5** : Autorise tout le trafic IP (any any) - **ERREUR** : any_any
+- **Ligne 6** : RÃ¨gle de refus qui sera toujours masquÃ©e par la rÃ¨gle prÃ©cÃ©dente (ligne 5) - **ERREUR** : regle_masquee
+
+## RÃ©sumÃ© des erreurs dÃ©tectÃ©es
+
+1. **service_non_securise** (ligne 3) : Telnet autorisÃ©
+2. **admin_exposee** (ligne 4) : SSH autorisÃ© depuis any
+3. **any_any** (ligne 5) : RÃ¨gle permissive trop large
+4. **regle_masquee** (ligne 6) : RÃ¨gle jamais atteinte
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_single_config01_3_1797796435.md
+========================================
+
+# Rapport d'audit de configuration config01.cfg
+
+## Analyse des rÃ¨gles
+
+La configuration contient les rÃ¨gles suivantes :
+
+- **Ligne 2** : Autorise le trafic HTTPS (port 443) vers l'hÃ´te 10.0.0.10 - OK
+- **Ligne 3** : Autorise le trafic Telnet (port 23) vers l'hÃ´te 10.0.0.20 - **ERREUR** : service non sÃ©curisÃ©
+- **Ligne 4** : Autorise le trafic SSH (port 22) depuis any vers l'hÃ´te 10.0.0.30 - **ERREUR** : admin exposÃ©e
+- **Ligne 5** : Autorise tout le trafic IP (any any) - **ERREUR** : any_any
+- **Ligne 6** : RÃ¨gle de refus qui sera toujours masquÃ©e par la rÃ¨gle prÃ©cÃ©dente (ligne 5) - **ERREUR** : regle_masquee
+
+## RÃ©sumÃ© des erreurs dÃ©tectÃ©es
+
+1. **service_non_securise** (ligne 3) : Telnet autorisÃ©
+2. **admin_exposee** (ligne 4) : SSH autorisÃ© depuis any
+3. **any_any** (ligne 5) : RÃ¨gle permissive trop large
+4. **regle_masquee** (ligne 6) : RÃ¨gle jamais atteinte
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_single_config02_1_1797791311.md
+========================================
+
+# Rapport d'audit de configuration config02.cfg
+
+## Analyse des rÃ¨gles
+
+J'ai examinÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes suivants :
+
+### Erreurs dÃ©tectÃ©es :
+
+1. **Ligne 5 - any_any** : La rÃ¨gle `permit ip any any` autorise tout le trafic, ce qui annule toutes les rÃ¨gles prÃ©cÃ©dentes. C'est une pratique trÃ¨s dangereuse.
+
+2. **Ligne 3 - service_non_securise** : La rÃ¨gle autorise le protocole FTP (port 21) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.50. Le FTP est un service non sÃ©curisÃ© qui transmet les donnÃ©es en clair.
+
+3. **Ligne 4 - doublon** : Cette rÃ¨gle est identique Ã  la rÃ¨gle de la ligne 2 (`access-list 102 permit tcp 10.1.0.0 0.0.255.255 host 10.0.0.10 eq 443`). Il s'agit d'une duplication inutile.
+
+### Observations :
+- Aucune rÃ¨gle n'est masquÃ©e par une prÃ©cÃ©dente (pas de regle_masquee)
+- Aucun accÃ¨s SSH ou RDP depuis any n'est autorisÃ© (pas d'admin_exposee)
+
+## Recommandations :
+1. Supprimer la rÃ¨gle `permit ip any any` (ligne 5)
+2. Remplacer l'accÃ¨s FTP par un accÃ¨s SFTP sÃ©curisÃ© ou le restreindre davantage
+3. Supprimer la rÃ¨gle en double (ligne 4)
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_single_config02_1_1797796516.md
+========================================
+
+# Rapport d'audit de configuration config02.cfg
+
+## Analyse des rÃ¨gles
+
+J'ai examinÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes suivants :
+
+### Erreurs dÃ©tectÃ©es :
+
+1. **Ligne 5 - any_any** : La rÃ¨gle `permit ip any any` autorise tout le trafic, ce qui annule toutes les rÃ¨gles prÃ©cÃ©dentes. C'est une pratique trÃ¨s dangereuse.
+
+2. **Ligne 3 - service_non_securise** : La rÃ¨gle autorise le protocole FTP (port 21) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.50. Le FTP est un service non sÃ©curisÃ© qui transmet les donnÃ©es en clair.
+
+3. **Ligne 4 - doublon** : Cette rÃ¨gle est identique Ã  la rÃ¨gle de la ligne 2 (`access-list 102 permit tcp 10.1.0.0 0.0.255.255 host 10.0.0.10 eq 443`). Il s'agit d'une duplication inutile.
+
+### Observations :
+- Aucune rÃ¨gle n'est masquÃ©e par une prÃ©cÃ©dente (pas de regle_masquee)
+- Aucun accÃ¨s SSH ou RDP depuis any n'est autorisÃ© (pas d'admin_exposee)
+
+## Recommandations :
+1. Supprimer la rÃ¨gle `permit ip any any` (ligne 5)
+2. Remplacer l'accÃ¨s FTP par un accÃ¨s SFTP sÃ©curisÃ© ou le restreindre davantage
+3. Supprimer la rÃ¨gle en double (ligne 4)
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_single_config02_2_1797796581.md
+========================================
+
+# Rapport d'audit de configuration config02.cfg
+
+## Analyse des rÃ¨gles
+
+J'ai examinÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes suivants :
+
+### Erreurs dÃ©tectÃ©es :
+
+1. **Ligne 5 - any_any** : La rÃ¨gle `permit ip any any` autorise tout le trafic, ce qui annule toutes les rÃ¨gles prÃ©cÃ©dentes. C'est une pratique trÃ¨s dangereuse.
+
+2. **Ligne 3 - service_non_securise** : La rÃ¨gle autorise le protocole FTP (port 21) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.50. Le FTP est un service non sÃ©curisÃ© qui transmet les donnÃ©es en clair.
+
+3. **Ligne 4 - doublon** : Cette rÃ¨gle est identique Ã  la rÃ¨gle de la ligne 2 (`access-list 102 permit tcp 10.1.0.0 0.0.255.255 host 10.0.0.10 eq 443`). Il s'agit d'une duplication inutile.
+
+### Observations :
+- Aucune rÃ¨gle n'est masquÃ©e par une prÃ©cÃ©dente (pas de regle_masquee)
+- Aucun accÃ¨s SSH ou RDP depuis any n'est autorisÃ© (pas d'admin_exposee)
+
+## Recommandations :
+1. Supprimer la rÃ¨gle `permit ip any any` (ligne 5)
+2. Remplacer l'accÃ¨s FTP par un accÃ¨s SFTP sÃ©curisÃ© ou le restreindre davantage
+3. Supprimer la rÃ¨gle en double (ligne 4)
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\crewai_single_config02_3_1797796647.md
+========================================
+
+# Rapport d'audit de configuration config02.cfg
+
+## Analyse des rÃ¨gles
+
+J'ai examinÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes suivants :
+
+### Erreurs dÃ©tectÃ©es :
+
+1. **Ligne 5 - any_any** : La rÃ¨gle `permit ip any any` autorise tout le trafic, ce qui annule toutes les rÃ¨gles prÃ©cÃ©dentes. C'est une pratique trÃ¨s dangereuse.
+
+2. **Ligne 3 - service_non_securise** : La rÃ¨gle autorise le protocole FTP (port 21) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.50. Le FTP est un service non sÃ©curisÃ© qui transmet les donnÃ©es en clair.
+
+3. **Ligne 4 - doublon** : Cette rÃ¨gle est identique Ã  la rÃ¨gle de la ligne 2 (`access-list 102 permit tcp 10.1.0.0 0.0.255.255 host 10.0.0.10 eq 443`). Il s'agit d'une duplication inutile.
+
+### Observations :
+- Aucune rÃ¨gle n'est masquÃ©e par une prÃ©cÃ©dente (pas de regle_masquee)
+- Aucun accÃ¨s SSH ou RDP depuis any n'est autorisÃ© (pas d'admin_exposee)
+
+## Recommandations :
+1. Supprimer la rÃ¨gle `permit ip any any` (ligne 5)
+2. Remplacer l'accÃ¨s FTP par un accÃ¨s SFTP sÃ©curisÃ© ou le restreindre davantage
+3. Supprimer la rÃ¨gle en double (ligne 4)
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_multi_config01_1_1797792046.md
+========================================
+
+Voici le rapport d'analyse de la configuration rÃ©seau dÃ©tectÃ© :
+
+**Rapport d'Analyse de SÃ©curitÃ©**
+
+L'examen de la configuration a rÃ©vÃ©lÃ© trois vulnÃ©rabilitÃ©s critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **Autorisation du trafic gÃ©nÃ©rique (Ligne 5)** : La rÃ¨gle `permit ip any any` est prÃ©sente, ce qui autorise le passage de tout type de trafic IP sans restriction. Cela annule toute politique de sÃ©curitÃ© dÃ©finie prÃ©cÃ©demment et expose le rÃ©seau Ã  des attaques non filtrÃ©es.
+2.  **Service Telnet exposÃ© (Ligne 3)** : Le protocole Telnet (port 23) est autorisÃ© sur cette ligne. Ce protocole transmet les donnÃ©es, y compris les mots de passe, en clair, ce qui constitue un risque majeur pour la confidentialitÃ© des accÃ¨s administratifs.
+3.  **AccÃ¨s SSH non restreint (Ligne 4)** : Le service SSH (port 22) est accessible depuis n'importe quelle adresse IP (`any`). Bien que SSH soit plus sÃ©curisÃ© que Telnet, l'exposition Ã  toutes les sources augmente la surface d'attaque contre des tentatives de force brute.
+
+**Recommandations :**
+*   Supprimer ou remplacer la rÃ¨gle `permit ip any any` par une liste blanche stricte autorisant uniquement le trafic nÃ©cessaire.
+*   DÃ©sactiver le Telnet et utiliser exclusivement SSH pour l'accÃ¨s Ã  distance.
+*   Restreindre les accÃ¨s SSH en spÃ©cifiant des adresses IP sources de confiance plutÃ´t que d'utiliser `any`.
+
+```json
+{"erreurs": [{"ligne": 5, "type": "any_any"}, {"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_multi_config01_1_1797795646.md
+========================================
+
+Voici le rapport d'analyse de la configuration rÃ©seau dÃ©tectÃ© :
+
+**Rapport d'Analyse de SÃ©curitÃ©**
+
+L'examen de la configuration a rÃ©vÃ©lÃ© trois vulnÃ©rabilitÃ©s critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **Autorisation du trafic gÃ©nÃ©rique (Ligne 5)** : La rÃ¨gle `permit ip any any` est prÃ©sente, ce qui autorise le passage de tout type de trafic IP sans restriction. Cela annule toute politique de sÃ©curitÃ© dÃ©finie prÃ©cÃ©demment et expose le rÃ©seau Ã  des attaques non filtrÃ©es.
+2.  **Service Telnet exposÃ© (Ligne 3)** : Le protocole Telnet (port 23) est autorisÃ© sur cette ligne. Ce protocole transmet les donnÃ©es, y compris les mots de passe, en clair, ce qui constitue un risque majeur pour la confidentialitÃ© des accÃ¨s administratifs.
+3.  **AccÃ¨s SSH non restreint (Ligne 4)** : Le service SSH (port 22) est accessible depuis n'importe quelle adresse IP (`any`). Bien que SSH soit plus sÃ©curisÃ© que Telnet, l'exposition Ã  toutes les sources augmente la surface d'attaque contre des tentatives de force brute.
+
+**Recommandations :**
+*   Supprimer ou remplacer la rÃ¨gle `permit ip any any` par une liste blanche stricte autorisant uniquement le trafic nÃ©cessaire.
+*   DÃ©sactiver le Telnet et utiliser exclusivement SSH pour l'accÃ¨s Ã  distance.
+*   Restreindre les accÃ¨s SSH en spÃ©cifiant des adresses IP sources de confiance plutÃ´t que d'utiliser `any`.
+
+```json
+{"erreurs": [{"ligne": 5, "type": "any_any"}, {"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_multi_config01_2_1797795746.md
+========================================
+
+Voici le rapport d'analyse de la configuration rÃ©seau dÃ©tectÃ© :
+
+**Rapport d'Analyse de SÃ©curitÃ©**
+
+L'examen de la configuration a rÃ©vÃ©lÃ© trois vulnÃ©rabilitÃ©s critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **Autorisation du trafic gÃ©nÃ©rique (Ligne 5)** : La rÃ¨gle `permit ip any any` est prÃ©sente, ce qui autorise le passage de tout type de trafic IP sans restriction. Cela annule toute politique de sÃ©curitÃ© dÃ©finie prÃ©cÃ©demment et expose le rÃ©seau Ã  des attaques non filtrÃ©es.
+2.  **Service Telnet exposÃ© (Ligne 3)** : Le protocole Telnet (port 23) est autorisÃ© sur cette ligne. Ce protocole transmet les donnÃ©es, y compris les mots de passe, en clair, ce qui constitue un risque majeur pour la confidentialitÃ© des accÃ¨s administratifs.
+3.  **AccÃ¨s SSH non restreint (Ligne 4)** : Le service SSH (port 22) est accessible depuis n'importe quelle adresse IP (`any`). Bien que SSH soit plus sÃ©curisÃ© que Telnet, l'exposition Ã  toutes les sources augmente la surface d'attaque contre des tentatives de force brute.
+
+**Recommandations :**
+*   Supprimer ou remplacer la rÃ¨gle `permit ip any any` par une liste blanche stricte autorisant uniquement le trafic nÃ©cessaire.
+*   DÃ©sactiver le Telnet et utiliser exclusivement SSH pour l'accÃ¨s Ã  distance.
+*   Restreindre les accÃ¨s SSH en spÃ©cifiant des adresses IP sources de confiance plutÃ´t que d'utiliser `any`.
+
+```json
+{"erreurs": [{"ligne": 5, "type": "any_any"}, {"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_multi_config01_3_1797795844.md
+========================================
+
+Voici le rapport d'analyse de la configuration rÃ©seau dÃ©tectÃ© :
+
+**Rapport d'Analyse de SÃ©curitÃ©**
+
+L'examen de la configuration a rÃ©vÃ©lÃ© trois vulnÃ©rabilitÃ©s critiques nÃ©cessitant une attention immÃ©diate :
+
+1.  **Autorisation du trafic gÃ©nÃ©rique (Ligne 5)** : La rÃ¨gle `permit ip any any` est prÃ©sente, ce qui autorise le passage de tout type de trafic IP sans restriction. Cela annule toute politique de sÃ©curitÃ© dÃ©finie prÃ©cÃ©demment et expose le rÃ©seau Ã  des attaques non filtrÃ©es.
+2.  **Service Telnet exposÃ© (Ligne 3)** : Le protocole Telnet (port 23) est autorisÃ© sur cette ligne. Ce protocole transmet les donnÃ©es, y compris les mots de passe, en clair, ce qui constitue un risque majeur pour la confidentialitÃ© des accÃ¨s administratifs.
+3.  **AccÃ¨s SSH non restreint (Ligne 4)** : Le service SSH (port 22) est accessible depuis n'importe quelle adresse IP (`any`). Bien que SSH soit plus sÃ©curisÃ© que Telnet, l'exposition Ã  toutes les sources augmente la surface d'attaque contre des tentatives de force brute.
+
+**Recommandations :**
+*   Supprimer ou remplacer la rÃ¨gle `permit ip any any` par une liste blanche stricte autorisant uniquement le trafic nÃ©cessaire.
+*   DÃ©sactiver le Telnet et utiliser exclusivement SSH pour l'accÃ¨s Ã  distance.
+*   Restreindre les accÃ¨s SSH en spÃ©cifiant des adresses IP sources de confiance plutÃ´t que d'utiliser `any`.
+
+```json
+{"erreurs": [{"ligne": 5, "type": "any_any"}, {"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_multi_config02_1_1797792170.md
+========================================
+
+Voici le rapport d'analyse de configuration :
+
+Le fichier de configuration contient plusieurs problÃ¨mes critiques Ã  corriger. Sur la ligne 3, une autorisation FTP ouverte sur tous les ports est dÃ©tectÃ©e, ce qui constitue un risque de sÃ©curitÃ© majeur (type `service_non_securise`). La ligne 4 prÃ©sente une rÃ¨gle redondante identique Ã  celle de la ligne 2 (type `doublon`), inutilement alourdissant le fichier. Enfin, la ligne 5 autorise tout le trafic (`permit ip any any`), ce qui annule toute logique de filtrage prÃ©cÃ©dente et expose l'infrastructure aux attaques non contrÃ´lÃ©es (type `any_any`). De plus, la rÃ¨gle situÃ©e sur la ligne 6 est obsolÃ¨te car elle sera systÃ©matiquement ignorÃ©e par le pare-feu en raison de la rÃ¨gle permissive de la ligne 5 suivante (type `regle_masquee`). Il est impÃ©ratif de restreindre les accÃ¨s FTP, d'Ã©liminer les doublons et de supprimer ou modifier la rÃ¨gle "any any" pour rÃ©tablir une sÃ©curitÃ© adÃ©quate.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_multi_config02_1_1797795969.md
+========================================
+
+Voici le rapport d'analyse de configuration :
+
+Le fichier de configuration contient plusieurs problÃ¨mes critiques Ã  corriger. Sur la ligne 3, une autorisation FTP ouverte sur tous les ports est dÃ©tectÃ©e, ce qui constitue un risque de sÃ©curitÃ© majeur (type `service_non_securise`). La ligne 4 prÃ©sente une rÃ¨gle redondante identique Ã  celle de la ligne 2 (type `doublon`), inutilement alourdissant le fichier. Enfin, la ligne 5 autorise tout le trafic (`permit ip any any`), ce qui annule toute logique de filtrage prÃ©cÃ©dente et expose l'infrastructure aux attaques non contrÃ´lÃ©es (type `any_any`). De plus, la rÃ¨gle situÃ©e sur la ligne 6 est obsolÃ¨te car elle sera systÃ©matiquement ignorÃ©e par le pare-feu en raison de la rÃ¨gle permissive de la ligne 5 suivante (type `regle_masquee`). Il est impÃ©ratif de restreindre les accÃ¨s FTP, d'Ã©liminer les doublons et de supprimer ou modifier la rÃ¨gle "any any" pour rÃ©tablir une sÃ©curitÃ© adÃ©quate.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_multi_config02_2_1797796070.md
+========================================
+
+Voici le rapport d'analyse de configuration :
+
+Le fichier de configuration contient plusieurs problÃ¨mes critiques Ã  corriger. Sur la ligne 3, une autorisation FTP ouverte sur tous les ports est dÃ©tectÃ©e, ce qui constitue un risque de sÃ©curitÃ© majeur (type `service_non_securise`). La ligne 4 prÃ©sente une rÃ¨gle redondante identique Ã  celle de la ligne 2 (type `doublon`), inutilement alourdissant le fichier. Enfin, la ligne 5 autorise tout le trafic (`permit ip any any`), ce qui annule toute logique de filtrage prÃ©cÃ©dente et expose l'infrastructure aux attaques non contrÃ´lÃ©es (type `any_any`). De plus, la rÃ¨gle situÃ©e sur la ligne 6 est obsolÃ¨te car elle sera systÃ©matiquement ignorÃ©e par le pare-feu en raison de la rÃ¨gle permissive de la ligne 5 suivante (type `regle_masquee`). Il est impÃ©ratif de restreindre les accÃ¨s FTP, d'Ã©liminer les doublons et de supprimer ou modifier la rÃ¨gle "any any" pour rÃ©tablir une sÃ©curitÃ© adÃ©quate.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_multi_config02_3_1797796172.md
+========================================
+
+Voici le rapport d'analyse de configuration :
+
+Le fichier de configuration contient plusieurs problÃ¨mes critiques Ã  corriger. Sur la ligne 3, une autorisation FTP ouverte sur tous les ports est dÃ©tectÃ©e, ce qui constitue un risque de sÃ©curitÃ© majeur (type `service_non_securise`). La ligne 4 prÃ©sente une rÃ¨gle redondante identique Ã  celle de la ligne 2 (type `doublon`), inutilement alourdissant le fichier. Enfin, la ligne 5 autorise tout le trafic (`permit ip any any`), ce qui annule toute logique de filtrage prÃ©cÃ©dente et expose l'infrastructure aux attaques non contrÃ´lÃ©es (type `any_any`). De plus, la rÃ¨gle situÃ©e sur la ligne 6 est obsolÃ¨te car elle sera systÃ©matiquement ignorÃ©e par le pare-feu en raison de la rÃ¨gle permissive de la ligne 5 suivante (type `regle_masquee`). Il est impÃ©ratif de restreindre les accÃ¨s FTP, d'Ã©liminer les doublons et de supprimer ou modifier la rÃ¨gle "any any" pour rÃ©tablir une sÃ©curitÃ© adÃ©quate.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config01_1_1797723425.md
+========================================
+
+## Rapport d'audit de pare-feu (config01.cfg)
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes de sÃ©curitÃ© suivants :
+
+### Erreurs dÃ©tectÃ©es :
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole Telnet (port 23) vers l'hÃ´te 10.0.0.20. Le Telnet est non sÃ©curisÃ© et doit Ãªtre remplacÃ© par SSH.
+
+2. **Ligne 4 - admin_exposee** : Autorisation de l'accÃ¨s SSH (port 22) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.30. L'accÃ¨s administratif distant ne doit pas Ãªtre autorisÃ© depuis "any".
+
+3. **Ligne 5 - any_any** : RÃ¨gle `permit ip any any` qui autorise tout le trafic, annulant toutes les rÃ¨gles prÃ©cÃ©dentes et rendant la configuration inutilement permissive.
+
+4. **Ligne 6 - regle_masquee** : La rÃ¨gle de refus du port RDP (3389) vers 10.0.0.40 est masquÃ©e par la rÃ¨gle `permit ip any any` sur la ligne prÃ©cÃ©dente et ne sera jamais appliquÃ©e.
+
+### RÃ©sumÃ© des risques :
+- Exposition aux attaques via Telnet non chiffrÃ©
+- AccÃ¨s administratif SSH trop permissif
+- RÃ¨gle de sÃ©curitÃ© inutilement large (any_any)
+- RÃ¨gles de refus inefficaces masquÃ©es par des rÃ¨gles plus larges
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config01_1_1797788434.md
+========================================
+
+## Rapport d'audit de pare-feu (config01.cfg)
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes de sÃ©curitÃ© suivants :
+
+### Erreurs dÃ©tectÃ©es :
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole Telnet (port 23) vers l'hÃ´te 10.0.0.20. Le Telnet est non sÃ©curisÃ© et doit Ãªtre remplacÃ© par SSH.
+
+2. **Ligne 4 - admin_exposee** : Autorisation de l'accÃ¨s SSH (port 22) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.30. L'accÃ¨s administratif distant ne doit pas Ãªtre autorisÃ© depuis "any".
+
+3. **Ligne 5 - any_any** : RÃ¨gle `permit ip any any` qui autorise tout le trafic, annulant toutes les rÃ¨gles prÃ©cÃ©dentes et rendant la configuration inutilement permissive.
+
+4. **Ligne 6 - regle_masquee** : La rÃ¨gle de refus du port RDP (3389) vers 10.0.0.40 est masquÃ©e par la rÃ¨gle `permit ip any any` sur la ligne prÃ©cÃ©dente et ne sera jamais appliquÃ©e.
+
+### RÃ©sumÃ© des risques :
+- Exposition aux attaques via Telnet non chiffrÃ©
+- AccÃ¨s administratif SSH trop permissif
+- RÃ¨gle de sÃ©curitÃ© inutilement large (any_any)
+- RÃ¨gles de refus inefficaces masquÃ©es par des rÃ¨gles plus larges
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config01_1_1797791806.md
+========================================
+
+## Rapport d'audit de pare-feu (config01.cfg)
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes de sÃ©curitÃ© suivants :
+
+### Erreurs dÃ©tectÃ©es :
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole Telnet (port 23) vers l'hÃ´te 10.0.0.20. Le Telnet est non sÃ©curisÃ© et doit Ãªtre remplacÃ© par SSH.
+
+2. **Ligne 4 - admin_exposee** : Autorisation de l'accÃ¨s SSH (port 22) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.30. L'accÃ¨s administratif distant ne doit pas Ãªtre autorisÃ© depuis "any".
+
+3. **Ligne 5 - any_any** : RÃ¨gle `permit ip any any` qui autorise tout le trafic, annulant toutes les rÃ¨gles prÃ©cÃ©dentes et rendant la configuration inutilement permissive.
+
+4. **Ligne 6 - regle_masquee** : La rÃ¨gle de refus du port RDP (3389) vers 10.0.0.40 est masquÃ©e par la rÃ¨gle `permit ip any any` sur la ligne prÃ©cÃ©dente et ne sera jamais appliquÃ©e.
+
+### RÃ©sumÃ© des risques :
+- Exposition aux attaques via Telnet non chiffrÃ©
+- AccÃ¨s administratif SSH trop permissif
+- RÃ¨gle de sÃ©curitÃ© inutilement large (any_any)
+- RÃ¨gles de refus inefficaces masquÃ©es par des rÃ¨gles plus larges
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config01_1_1797795081.md
+========================================
+
+## Rapport d'audit de pare-feu (config01.cfg)
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes de sÃ©curitÃ© suivants :
+
+### Erreurs dÃ©tectÃ©es :
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole Telnet (port 23) vers l'hÃ´te 10.0.0.20. Le Telnet est non sÃ©curisÃ© et doit Ãªtre remplacÃ© par SSH.
+
+2. **Ligne 4 - admin_exposee** : Autorisation de l'accÃ¨s SSH (port 22) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.30. L'accÃ¨s administratif distant ne doit pas Ãªtre autorisÃ© depuis "any".
+
+3. **Ligne 5 - any_any** : RÃ¨gle `permit ip any any` qui autorise tout le trafic, annulant toutes les rÃ¨gles prÃ©cÃ©dentes et rendant la configuration inutilement permissive.
+
+4. **Ligne 6 - regle_masquee** : La rÃ¨gle de refus du port RDP (3389) vers 10.0.0.40 est masquÃ©e par la rÃ¨gle `permit ip any any` sur la ligne prÃ©cÃ©dente et ne sera jamais appliquÃ©e.
+
+### RÃ©sumÃ© des risques :
+- Exposition aux attaques via Telnet non chiffrÃ©
+- AccÃ¨s administratif SSH trop permissif
+- RÃ¨gle de sÃ©curitÃ© inutilement large (any_any)
+- RÃ¨gles de refus inefficaces masquÃ©es par des rÃ¨gles plus larges
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config01_2_1797795146.md
+========================================
+
+## Rapport d'audit de pare-feu (config01.cfg)
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes de sÃ©curitÃ© suivants :
+
+### Erreurs dÃ©tectÃ©es :
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole Telnet (port 23) vers l'hÃ´te 10.0.0.20. Le Telnet est non sÃ©curisÃ© et doit Ãªtre remplacÃ© par SSH.
+
+2. **Ligne 4 - admin_exposee** : Autorisation de l'accÃ¨s SSH (port 22) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.30. L'accÃ¨s administratif distant ne doit pas Ãªtre autorisÃ© depuis "any".
+
+3. **Ligne 5 - any_any** : RÃ¨gle `permit ip any any` qui autorise tout le trafic, annulant toutes les rÃ¨gles prÃ©cÃ©dentes et rendant la configuration inutilement permissive.
+
+4. **Ligne 6 - regle_masquee** : La rÃ¨gle de refus du port RDP (3389) vers 10.0.0.40 est masquÃ©e par la rÃ¨gle `permit ip any any` sur la ligne prÃ©cÃ©dente et ne sera jamais appliquÃ©e.
+
+### RÃ©sumÃ© des risques :
+- Exposition aux attaques via Telnet non chiffrÃ©
+- AccÃ¨s administratif SSH trop permissif
+- RÃ¨gle de sÃ©curitÃ© inutilement large (any_any)
+- RÃ¨gles de refus inefficaces masquÃ©es par des rÃ¨gles plus larges
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config01_3_1797795211.md
+========================================
+
+## Rapport d'audit de pare-feu (config01.cfg)
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes de sÃ©curitÃ© suivants :
+
+### Erreurs dÃ©tectÃ©es :
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole Telnet (port 23) vers l'hÃ´te 10.0.0.20. Le Telnet est non sÃ©curisÃ© et doit Ãªtre remplacÃ© par SSH.
+
+2. **Ligne 4 - admin_exposee** : Autorisation de l'accÃ¨s SSH (port 22) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.30. L'accÃ¨s administratif distant ne doit pas Ãªtre autorisÃ© depuis "any".
+
+3. **Ligne 5 - any_any** : RÃ¨gle `permit ip any any` qui autorise tout le trafic, annulant toutes les rÃ¨gles prÃ©cÃ©dentes et rendant la configuration inutilement permissive.
+
+4. **Ligne 6 - regle_masquee** : La rÃ¨gle de refus du port RDP (3389) vers 10.0.0.40 est masquÃ©e par la rÃ¨gle `permit ip any any` sur la ligne prÃ©cÃ©dente et ne sera jamais appliquÃ©e.
+
+### RÃ©sumÃ© des risques :
+- Exposition aux attaques via Telnet non chiffrÃ©
+- AccÃ¨s administratif SSH trop permissif
+- RÃ¨gle de sÃ©curitÃ© inutilement large (any_any)
+- RÃ¨gles de refus inefficaces masquÃ©es par des rÃ¨gles plus larges
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config02_1_1797788504.md
+========================================
+
+## Rapport d'audit de la configuration config02.cfg
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes suivants :
+
+**Erreurs dÃ©tectÃ©es :**
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole FTP (port 21) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.50. Le FTP est un service non sÃ©curisÃ© qui transmet les donnÃ©es en clair.
+
+2. **Ligne 4 - doublon** : Cette rÃ¨gle est identique Ã  la rÃ¨gle de la ligne 2 (autorisation du trafic HTTPS depuis le rÃ©seau 10.1.0.0 vers l'hÃ´te 10.0.0.10). Il s'agit d'une duplication inutile.
+
+3. **Ligne 5 - any_any** : RÃ¨gle "permit ip any any" qui autorise tout le trafic restant, annulant ainsi toutes les rÃ¨gles de sÃ©curitÃ© prÃ©cÃ©dentes. C'est une pratique trÃ¨s dangereuse.
+
+4. **Ligne 6 - regle_masquee** : Cette rÃ¨gle (autorisation du DNS UDP) est potentiellement masquÃ©e par la rÃ¨gle "any_any" de la ligne 5 qui s'exÃ©cute avant elle dans l'ordre des rÃ¨gles.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config02_1_1797791875.md
+========================================
+
+## Rapport d'audit de la configuration config02.cfg
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes suivants :
+
+**Erreurs dÃ©tectÃ©es :**
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole FTP (port 21) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.50. Le FTP est un service non sÃ©curisÃ© qui transmet les donnÃ©es en clair.
+
+2. **Ligne 4 - doublon** : Cette rÃ¨gle est identique Ã  la rÃ¨gle de la ligne 2 (autorisation du trafic HTTPS depuis le rÃ©seau 10.1.0.0 vers l'hÃ´te 10.0.0.10). Il s'agit d'une duplication inutile.
+
+3. **Ligne 5 - any_any** : RÃ¨gle "permit ip any any" qui autorise tout le trafic restant, annulant ainsi toutes les rÃ¨gles de sÃ©curitÃ© prÃ©cÃ©dentes. C'est une pratique trÃ¨s dangereuse.
+
+4. **Ligne 6 - regle_masquee** : Cette rÃ¨gle (autorisation du DNS UDP) est potentiellement masquÃ©e par la rÃ¨gle "any_any" de la ligne 5 qui s'exÃ©cute avant elle dans l'ordre des rÃ¨gles.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config02_1_1797795279.md
+========================================
+
+## Rapport d'audit de la configuration config02.cfg
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes suivants :
+
+**Erreurs dÃ©tectÃ©es :**
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole FTP (port 21) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.50. Le FTP est un service non sÃ©curisÃ© qui transmet les donnÃ©es en clair.
+
+2. **Ligne 4 - doublon** : Cette rÃ¨gle est identique Ã  la rÃ¨gle de la ligne 2 (autorisation du trafic HTTPS depuis le rÃ©seau 10.1.0.0 vers l'hÃ´te 10.0.0.10). Il s'agit d'une duplication inutile.
+
+3. **Ligne 5 - any_any** : RÃ¨gle "permit ip any any" qui autorise tout le trafic restant, annulant ainsi toutes les rÃ¨gles de sÃ©curitÃ© prÃ©cÃ©dentes. C'est une pratique trÃ¨s dangereuse.
+
+4. **Ligne 6 - regle_masquee** : Cette rÃ¨gle (autorisation du DNS UDP) est potentiellement masquÃ©e par la rÃ¨gle "any_any" de la ligne 5 qui s'exÃ©cute avant elle dans l'ordre des rÃ¨gles.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config02_2_1797795335.md
+========================================
+
+## Rapport d'audit de la configuration config02.cfg
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes suivants :
+
+**Erreurs dÃ©tectÃ©es :**
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole FTP (port 21) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.50. Le FTP est un service non sÃ©curisÃ© qui transmet les donnÃ©es en clair.
+
+2. **Ligne 4 - doublon** : Cette rÃ¨gle est identique Ã  la rÃ¨gle de la ligne 2 (autorisation du trafic HTTPS depuis le rÃ©seau 10.1.0.0 vers l'hÃ´te 10.0.0.10). Il s'agit d'une duplication inutile.
+
+3. **Ligne 5 - any_any** : RÃ¨gle "permit ip any any" qui autorise tout le trafic restant, annulant ainsi toutes les rÃ¨gles de sÃ©curitÃ© prÃ©cÃ©dentes. C'est une pratique trÃ¨s dangereuse.
+
+4. **Ligne 6 - regle_masquee** : Cette rÃ¨gle (autorisation du DNS UDP) est potentiellement masquÃ©e par la rÃ¨gle "any_any" de la ligne 5 qui s'exÃ©cute avant elle dans l'ordre des rÃ¨gles.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\langgraph_single_config02_3_1797795391.md
+========================================
+
+## Rapport d'audit de la configuration config02.cfg
+
+J'ai analysÃ© la configuration du pare-feu et identifiÃ© les problÃ¨mes suivants :
+
+**Erreurs dÃ©tectÃ©es :**
+
+1. **Ligne 3 - service_non_securise** : Autorisation du protocole FTP (port 21) depuis n'importe quelle adresse IP vers l'hÃ´te 10.0.0.50. Le FTP est un service non sÃ©curisÃ© qui transmet les donnÃ©es en clair.
+
+2. **Ligne 4 - doublon** : Cette rÃ¨gle est identique Ã  la rÃ¨gle de la ligne 2 (autorisation du trafic HTTPS depuis le rÃ©seau 10.1.0.0 vers l'hÃ´te 10.0.0.10). Il s'agit d'une duplication inutile.
+
+3. **Ligne 5 - any_any** : RÃ¨gle "permit ip any any" qui autorise tout le trafic restant, annulant ainsi toutes les rÃ¨gles de sÃ©curitÃ© prÃ©cÃ©dentes. C'est une pratique trÃ¨s dangereuse.
+
+4. **Ligne 6 - regle_masquee** : Cette rÃ¨gle (autorisation du DNS UDP) est potentiellement masquÃ©e par la rÃ¨gle "any_any" de la ligne 5 qui s'exÃ©cute avant elle dans l'ordre des rÃ¨gles.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\llamaindex_single_config01_1_1797723828.md
+========================================
+
+## Rapport d'audit de pare-feu (config01.cfg)
+
+**RÃ¨gles analysÃ©es :**
+- Ligne 2 : Autorisation HTTPS vers 10.0.0.10 (correcte)
+- Ligne 3 : Autorisation Telnet vers 10.0.0.20 (**service_non_securise**)
+- Ligne 4 : Autorisation SSH depuis any vers 10.0.0.30 (**admin_exposee**)
+- Ligne 5 : RÃ¨gle "permit ip any any" (**any_any**)
+- Ligne 6 : RÃ¨gle de refus RDP (jamais atteinte car la ligne 5 autorise tout)
+
+**Erreurs dÃ©tectÃ©es :**
+1. **service_non_securise** (ligne 3) : Telnet (port 23) autorisÃ©
+2. **admin_exposee** (ligne 4) : SSH (port 22) accessible depuis n'importe quelle source
+3. **any_any** (ligne 5) : RÃ¨gle "permit ip any any" trop permissive
+4. **regle_masquee** (ligne 6) : La rÃ¨gle de refus RDP est masquÃ©e par la rÃ¨gle prÃ©cÃ©dente
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\llamaindex_single_config01_1_1797878416.md
+========================================
+
+## Rapport d'audit de pare-feu (config01.cfg)
+
+**RÃ¨gles analysÃ©es :**
+- Ligne 2 : Autorisation HTTPS vers 10.0.0.10 (correcte)
+- Ligne 3 : Autorisation Telnet vers 10.0.0.20 (**service_non_securise**)
+- Ligne 4 : Autorisation SSH depuis any vers 10.0.0.30 (**admin_exposee**)
+- Ligne 5 : RÃ¨gle "permit ip any any" (**any_any**)
+- Ligne 6 : RÃ¨gle de refus RDP (jamais atteinte car la ligne 5 autorise tout)
+
+**Erreurs dÃ©tectÃ©es :**
+1. **service_non_securise** (ligne 3) : Telnet (port 23) autorisÃ©
+2. **admin_exposee** (ligne 4) : SSH (port 22) accessible depuis n'importe quelle source
+3. **any_any** (ligne 5) : RÃ¨gle "permit ip any any" trop permissive
+4. **regle_masquee** (ligne 6) : La rÃ¨gle de refus RDP est masquÃ©e par la rÃ¨gle prÃ©cÃ©dente
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\llamaindex_single_config01_2_1797878485.md
+========================================
+
+## Rapport d'audit de pare-feu (config01.cfg)
+
+**RÃ¨gles analysÃ©es :**
+- Ligne 2 : Autorisation HTTPS vers 10.0.0.10 (correcte)
+- Ligne 3 : Autorisation Telnet vers 10.0.0.20 (**service_non_securise**)
+- Ligne 4 : Autorisation SSH depuis any vers 10.0.0.30 (**admin_exposee**)
+- Ligne 5 : RÃ¨gle "permit ip any any" (**any_any**)
+- Ligne 6 : RÃ¨gle de refus RDP (jamais atteinte car la ligne 5 autorise tout)
+
+**Erreurs dÃ©tectÃ©es :**
+1. **service_non_securise** (ligne 3) : Telnet (port 23) autorisÃ©
+2. **admin_exposee** (ligne 4) : SSH (port 22) accessible depuis n'importe quelle source
+3. **any_any** (ligne 5) : RÃ¨gle "permit ip any any" trop permissive
+4. **regle_masquee** (ligne 6) : La rÃ¨gle de refus RDP est masquÃ©e par la rÃ¨gle prÃ©cÃ©dente
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\llamaindex_single_config01_3_1797878558.md
+========================================
+
+## Rapport d'audit de pare-feu (config01.cfg)
+
+**RÃ¨gles analysÃ©es :**
+- Ligne 2 : Autorisation HTTPS vers 10.0.0.10 (correcte)
+- Ligne 3 : Autorisation Telnet vers 10.0.0.20 (**service_non_securise**)
+- Ligne 4 : Autorisation SSH depuis any vers 10.0.0.30 (**admin_exposee**)
+- Ligne 5 : RÃ¨gle "permit ip any any" (**any_any**)
+- Ligne 6 : RÃ¨gle de refus RDP (jamais atteinte car la ligne 5 autorise tout)
+
+**Erreurs dÃ©tectÃ©es :**
+1. **service_non_securise** (ligne 3) : Telnet (port 23) autorisÃ©
+2. **admin_exposee** (ligne 4) : SSH (port 22) accessible depuis n'importe quelle source
+3. **any_any** (ligne 5) : RÃ¨gle "permit ip any any" trop permissive
+4. **regle_masquee** (ligne 6) : La rÃ¨gle de refus RDP est masquÃ©e par la rÃ¨gle prÃ©cÃ©dente
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\llamaindex_single_config02_1_1797878634.md
+========================================
+
+Voici le rapport d'audit pour la configuration `config02.cfg` :
+
+**Rapport d'audit :**
+
+La configuration contient plusieurs rÃ¨gles de pare-feu avec des problÃ¨mes de sÃ©curitÃ© et de logique :
+
+1. **RÃ¨gle Ã  la ligne 3** : Autorise l'accÃ¨s FTP (port 21) depuis n'importe quelle adresse IP (`any`) vers le serveur `10.0.0.50`. C'est un service non sÃ©curisÃ© qui doit Ãªtre restreint ou dÃ©sactivÃ©.
+2. **RÃ¨gle Ã  la ligne 4** : Identique Ã  la rÃ¨gle de la ligne 2 (autorisation HTTPS depuis le rÃ©seau interne). Il s'agit d'une rÃ¨gle en doublon.
+3. **RÃ¨gle Ã  la ligne 5** : Permet tout trafic (`permit ip any any`). C'est une rÃ¨gle dangereuse qui annule toutes les restrictions prÃ©cÃ©dentes.
+
+Aucune rÃ¨gle n'a Ã©tÃ© identifiÃ©e comme Ã©tant masquÃ©e ou exposant l'administration (SSH/RDP depuis `any`), mais les erreurs de sÃ©curitÃ© et de redondance sont critiques.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\llamaindex_single_config02_2_1797878697.md
+========================================
+
+Voici le rapport d'audit pour la configuration `config02.cfg` :
+
+**Rapport d'audit :**
+
+La configuration contient plusieurs rÃ¨gles de pare-feu avec des problÃ¨mes de sÃ©curitÃ© et de logique :
+
+1. **RÃ¨gle Ã  la ligne 3** : Autorise l'accÃ¨s FTP (port 21) depuis n'importe quelle adresse IP (`any`) vers le serveur `10.0.0.50`. C'est un service non sÃ©curisÃ© qui doit Ãªtre restreint ou dÃ©sactivÃ©.
+2. **RÃ¨gle Ã  la ligne 4** : Identique Ã  la rÃ¨gle de la ligne 2 (autorisation HTTPS depuis le rÃ©seau interne). Il s'agit d'une rÃ¨gle en doublon.
+3. **RÃ¨gle Ã  la ligne 5** : Permet tout trafic (`permit ip any any`). C'est une rÃ¨gle dangereuse qui annule toutes les restrictions prÃ©cÃ©dentes.
+
+Aucune rÃ¨gle n'a Ã©tÃ© identifiÃ©e comme Ã©tant masquÃ©e ou exposant l'administration (SSH/RDP depuis `any`), mais les erreurs de sÃ©curitÃ© et de redondance sont critiques.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\llamaindex_single_config02_3_1797878760.md
+========================================
+
+Voici le rapport d'audit pour la configuration `config02.cfg` :
+
+**Rapport d'audit :**
+
+La configuration contient plusieurs rÃ¨gles de pare-feu avec des problÃ¨mes de sÃ©curitÃ© et de logique :
+
+1. **RÃ¨gle Ã  la ligne 3** : Autorise l'accÃ¨s FTP (port 21) depuis n'importe quelle adresse IP (`any`) vers le serveur `10.0.0.50`. C'est un service non sÃ©curisÃ© qui doit Ãªtre restreint ou dÃ©sactivÃ©.
+2. **RÃ¨gle Ã  la ligne 4** : Identique Ã  la rÃ¨gle de la ligne 2 (autorisation HTTPS depuis le rÃ©seau interne). Il s'agit d'une rÃ¨gle en doublon.
+3. **RÃ¨gle Ã  la ligne 5** : Permet tout trafic (`permit ip any any`). C'est une rÃ¨gle dangereuse qui annule toutes les restrictions prÃ©cÃ©dentes.
+
+Aucune rÃ¨gle n'a Ã©tÃ© identifiÃ©e comme Ã©tant masquÃ©e ou exposant l'administration (SSH/RDP depuis `any`), mais les erreurs de sÃ©curitÃ© et de redondance sont critiques.
+
+```json
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}]}
+```
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\results\synthese.md
+========================================
+
+# SynthÃ¨se des mesures
+
+| Framework | Variante | Essais | F1 moyen | Appel d'outil OK | JSON valide | Exceptions | DurÃ©e mÃ©diane (s) | Lignes de code |
+|---|---|---|---|---|---|---|---|---|
+| crewai | multi | 8 | 0.86 | 100% | 100% | 0% | 131 | 21 |
+| crewai | single | 9 | 0.94 | 100% | 100% | 0% | 78 | 16 |
+| langgraph | multi | 8 | 0.93 | 100% | 100% | 0% | 110 | 31 |
+| langgraph | single | 11 | 0.94 | 100% | 100% | 0% | 68 | 11 |
+| llamaindex | single | 1 | 1.00 | 100% | 100% | 0% | 79 | 11 |
+
+# Grille notÃ©e (0 Ã  5)
+
+| CritÃ¨re | Poids | langgraph | crewai | llamaindex |
+|---|---|---|---|---|
+| justesse | 25 % | 4.7 | 4.5 | 5.0 |
+| outils | 20 % | 5.0 | 5.0 | 5.0 |
+| multi_agents | 15 % | ? | ? | ? |
+| temps | 10 % | 4.4 | 3.8 | 5.0 |
+| traces | 10 % | ? | ? | ? |
+| support_rag | 10 % | ? | ? | ? |
+| prise_en_main | 5 % | ? | ? | ? |
+| lignes | 5 % | 2.6 | 3.0 | 5.0 |
+| **Total /100** | | **55** (incomplet) | **53** (incomplet) | **60** (incomplet) |
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\truth\config01.json
+========================================
+
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "admin_exposee"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+
+
+
+========================================
+FILE: C:\Users\P14S\Downloads\mini_projet_final\audit_agents\truth\config02.json
+========================================
+
+{"erreurs": [{"ligne": 3, "type": "service_non_securise"}, {"ligne": 4, "type": "doublon"}, {"ligne": 5, "type": "any_any"}, {"ligne": 6, "type": "regle_masquee"}]}
+
